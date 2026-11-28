@@ -4,8 +4,11 @@ import base64
 import ctypes
 from ctypes import wintypes
 import json
+import logging
 import subprocess
 import time
+
+log = logging.getLogger("call_statistics")
 
 
 def read_msaa(handles, columns=None):
@@ -50,6 +53,8 @@ def msaa_tables(results):
         if not nodes:
             continue
         if result["truncated"] or result["errors"]:
+            log.warning("表の読み取りが途中で終わりました：hwnd=%s／ノード %d個／truncated=%s／errors=%s", result.get("hwnd"),
+                        len(nodes), result["truncated"], [str(e)[:200] for e in result["errors"]][:3])
             raise RuntimeError("履歴の読み取りが完了しませんでした。件数や検索範囲を確認してください。")
         raw_headers = [n["name"] for n in nodes if n["role"] == 25]
         # 見込検索のように同名カラム（スタッフ名・スタッフID）がある表は2つ目以降を「名前#2」とする。
@@ -76,14 +81,20 @@ def msaa_tables(results):
                 else:
                     labels = [h for h in raw_headers if belongs(cell, h)]
                     if len(labels) != 1 or raw_headers.count(labels[0]) != 1:
+                        log.warning("セルの列を決められません：%s／セル名「%s」（位置 %s）／候補 %s／読んだ列 %s／見出し %s", row.get("name"),
+                                    (cell["name"] or "")[:40], index, labels, kept, raw_headers)
                         raise RuntimeError("履歴のセルを読み取れませんでした。")
                     label = labels[0]
                 if cell["value"] is None or cell.get("error"):
+                    log.warning("セルの値を読めません：%s／列「%s」（位置 %s）／value=%s／error=%s／読んだ列 %s", row.get("name"), label, index,
+                                "None" if cell["value"] is None else "あり", cell.get("error"), kept)
                     raise RuntimeError("履歴のセルを読み取れませんでした。")
                 if label in values:
                     raise RuntimeError("履歴のカラム名が重複しています。")
                 values[label] = cell["value"]
             if kept is not None and cells and len(values) != len(kept):
+                log.warning("行のセル数が合いません：%s／読めた列 %s／読むはずの列 %s／セル %d個（位置 %s）／見出し %s", row.get("name"),
+                            list(values), kept, len(cells), positions, raw_headers)
                 raise RuntimeError("履歴のセルを読み取れませんでした。")
             if values:
                 rows.append(values)
