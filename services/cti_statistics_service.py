@@ -23,6 +23,8 @@ CB_GETLBTEXT = 0x0148
 CB_GETLBTEXTLEN = 0x0149
 CB_SETCURSEL = 0x014E
 CBN_SELCHANGE = 1
+# 一覧から選んで確定したときの通知（CTIは選択の変更だけでは検索条件の商材を切り替えないことがある）。
+CBN_SELENDOK = 9
 # 架電履歴の検索条件の「未選択」。CTIは商材が未選択だと架電結果詳細（現アナNGなど）を空欄で返す。
 UNSELECTED_CHOICE = "-"
 MAX_HISTORY_PAGES = 60
@@ -234,6 +236,16 @@ def current_list_product(nodes):
               and n["rect"][0] >= rect[2] - 4
               and abs((n["rect"][1] + n["rect"][3]) - (rect[1] + rect[3])) <= max(10, rect[3] - rect[1])]
     return min(values, key=lambda n: n["rect"][0])["text"].strip() if values else ""
+
+
+def detail_missing_note(auto_selected, reason=""):
+    """検索結果に架電結果詳細の列が無いときに、画面へ出すお知らせ。"""
+    note = "CTIが架電結果詳細を返さなかったため、NGが対話有か対話無か判定できません。"
+    if auto_selected:
+        note += "商材は自動で選びましたが、CTIの検索に反映されませんでした。"
+    elif reason:
+        note += reason
+    return note + "CTIの架電履歴タブで「商材」を見たい商材に手で選び、別のタブに戻してから、もう一度集計してください。"
 
 
 def product_to_select(items, current, preferred=""):
@@ -533,6 +545,11 @@ class CtiStatisticsCollector:
             if product:
                 self.select_choice(product["combo"], product["target"])
             result = self.search_history(cti, page, controls, staff)
+            grid, total = result[2], result[5]
+            if total and "架電結果詳細" not in grid["headers"]:
+                # 商材が未選択扱いのまま検索された（手で選んでもらうしかない）。
+                self.product_note = detail_missing_note(product is not None, self.product_note)
+                log.warning("検索結果に「架電結果詳細」列がありません（商材の自動選択：%s）。", "した" if product else "していない")
         except BaseException:
             if product:
                 try:
@@ -710,12 +727,16 @@ class CtiStatisticsCollector:
         return {"combo": combo, "items": items, "original": current, "target": target}
 
     def select_choice(self, combo, index):
-        """利用者が選んだときと同じく、選択を変えてから親へ CBN_SELCHANGE を送る（CTIの検索条件が切り替わる）。"""
+        """利用者が一覧から選んだときと同じく、選択を変えてから親へ CBN_SELCHANGE と CBN_SELENDOK を送る。
+
+        CTIは選択の変更（SELCHANGE）だけでは検索条件の商材を切り替えないことがあるため、確定（SELENDOK）も送る。
+        """
         if self.send_message(combo["hwnd"], CB_SETCURSEL, index) != index:
             raise RuntimeError("架電履歴の商材を選べませんでした。")
-        wparam = (CBN_SELCHANGE << 16) | (combo["control_id"] & 0xffff)
-        if self.send_message(combo["parent_hwnd"], WM_COMMAND, wparam, combo["hwnd"], 15000) is None:
-            raise RuntimeError("架電履歴の商材の切り替えに応答がありません。")
+        for code in (CBN_SELCHANGE, CBN_SELENDOK):
+            wparam = (code << 16) | (combo["control_id"] & 0xffff)
+            if self.send_message(combo["parent_hwnd"], WM_COMMAND, wparam, combo["hwnd"], 15000) is None:
+                raise RuntimeError("架電履歴の商材の切り替えに応答がありません。")
         if self.send_message(combo["hwnd"], CB_GETCURSEL) != index:
             raise RuntimeError("架電履歴の商材が切り替わりませんでした。")
         log.info("架電履歴の商材を選択位置 %d に切り替えました。", index)
