@@ -5,11 +5,13 @@ from datetime import datetime
 import hashlib
 import re
 import threading
+import time
 from types import SimpleNamespace
 
 from services.call_statistics import JST, StatisticsSnapshot, hourly_history_totals, may_be_new_prospect, normalize_name
 from services.cti_accessibility import Windows, msaa_tables, read_msaa, read_status_bar, uia_snapshot
 from services.cti_remote import set_date_time
+from services.statistics_log import log
 
 
 WM_COMMAND = 0x111
@@ -27,7 +29,8 @@ MAX_HISTORY_PAGES = 60
 # 架電履歴の表は50件ごとのページに分かれる（1ページ目を1回で読み終えるための目安。違っていても2回読んで確かめる）。
 HISTORY_PAGE_SIZE = 50
 # 集計に使う列だけを読む（表は19列。セルを1つずつ読むので、使わない列を読まないと数倍速い）。
-HISTORY_COLUMNS = ("対応日時", "対応スタッフ", "架電結果", "架電結果詳細", "IP電話通話時間", "管理番号", "通話ユニークID")
+# 商材は調査ログ用（NGの詳細が空になった行がどの商材か）。
+HISTORY_COLUMNS = ("対応日時", "対応スタッフ", "架電結果", "架電結果詳細", "IP電話通話時間", "管理番号", "通話ユニークID", "商材")
 PROSPECT_COLUMNS = ("管理番号", "スタッフ", "ランク")
 COUNTER_LABELS = {"総コール数": "total_calls", "新規見込": "new_prospects", "対話有NG": "ng_with_dialogue",
                   "対話無NG": "ng_without_dialogue", "有効コール": "valid_calls"}
@@ -299,6 +302,26 @@ def search_conditions(nodes):
             if any(kind in n["class_name"] for kind in ("EDIT", "COMBOBOX", "LISTBOX", "SysDateTimePick32"))}
 
 
+def log_history_rows(rows, day, staff_name):
+    """読んだ履歴の内訳を調査ログへ書く。顧客を特定できる値（管理番号など）は書かない。"""
+    own = [r for r in rows if normalize_name(r.get("対応スタッフ")) == normalize_name(staff_name)
+           and str(r.get("対応日時", "")).replace("/", "-").startswith(day)]
+    summary = {}
+    for r in own:
+        detail = r.get("架電結果詳細")
+        key = (r.get("商材", "（列なし）"), r.get("架電結果"), "詳細なし" if normalize_name(detail) in ("", "-") else "詳細あり")
+        summary[key] = summary.get(key, 0) + 1
+    log.info("読んだ履歴 %d件（本人・%s分 %d件）。内訳（商材, 架電結果, 詳細）：%s", len(rows), day, len(own),
+             sorted(summary.items(), key=lambda kv: -kv[1]))
+    if own and "架電結果詳細" not in own[0]:
+        log.warning("架電履歴の表に「架電結果詳細」列がありません。")
+    blank = [r for r in own if normalize_name(r.get("架電結果")) == "NG" and normalize_name(r.get("架電結果詳細")) in ("", "-")]
+    for r in blank[:200]:
+        log.info("詳細なしNG：%s／商材「%s」／詳細の値 %r／通話ID %s／通話時間 %s", r.get("対応日時"), r.get("商材", "（列なし）"),
+                 r.get("架電結果詳細"), "あり" if str(r.get("通話ユニークID") or "").strip() not in ("", "-", "0") else "なし",
+                 r.get("IP電話通話時間"))
+
+
 class CtiStatisticsCollector:
     def __init__(self, cancel=None):
         self.cancel = cancel or threading.Event()
@@ -331,19 +354,26 @@ class CtiStatisticsCollector:
         for attempt in range(10):
             if attempt and self.cancel.wait(0.3):
                 self.check_cancelled()
+            started = time.monotonic()
             tables = msaa_tables(read_msaa(handles, columns=columns))
             self.check_cancelled()
             grid = choose(tables, staff_hwnd)
             if grid is None:
+                log.warning("表の読み取り %d回目：検索後の表を特定できません（読めた表の見出し %s）", attempt + 1,
+                            [t["headers"][:4] for t in tables if t["headers"]])
                 raise RuntimeError("検索後の表を取得できませんでした。")
             if previous is not None and grid["rows"] == previous:
+                log.info("表の読み取り %d回目：%.1f秒、まだ前のページのまま", attempt + 1, time.monotonic() - started)
                 continue
             want = expected(grid) if callable(expected) else expected
+            log.info("表の読み取り %d回目：%.1f秒、%d行（件数表示から見込んだ行数 %s）", attempt + 1, time.monotonic() - started,
+                     len(grid["rows"]), want)
             if want is not None and len(grid["rows"]) == want:
                 return grid, tables
             if stable is not None and stable == grid["rows"]:
                 return grid, tables
             stable = grid["rows"]
+        log.warning("表の読み取り：10回読んでも内容が定まりませんでした。")
         raise RuntimeError("表の更新が完了しませんでした。")
 
     def counted_rows(self, cti, count):
@@ -377,6 +407,8 @@ class CtiStatisticsCollector:
         past = day != self.started_day
         if day > self.started_day:
             raise RuntimeError("先の日付は集計できません。")
+        log.info("==== 集計開始：%s（%s） ====", day, "過去日" if past else "当日")
+        collect_started = time.monotonic()
         self.windows = Windows()
         ctis = self.windows.windows("CTIメイン")
         if len(ctis) != 1:
@@ -403,11 +435,14 @@ class CtiStatisticsCollector:
             totals = hourly_history_totals(rows, day, staff_name, numeric_unit, ranks)
             halves = hourly_history_totals(rows, day, staff_name, numeric_unit, ranks, interval_minutes=30)
         except CollectionCancelled:
+            log.info("集計を中止しました（%.1f秒）", time.monotonic() - collect_started)
             raise
         except CollectionSkipped as exc:
+            log.info("履歴の取得を見送り：%s", exc)
             self._history_context = None  # 集計していない一覧はクリアしない
             return StatisticsSnapshot(**base, note=str(exc))
         except (RuntimeError, ValueError) as exc:
+            log.warning("履歴を取得できませんでした（%.1f秒）：%s", time.monotonic() - collect_started, exc, exc_info=True)
             self._history_context = None
             return StatisticsSnapshot(**base, note=f"履歴を取得できませんでした：{exc}")
         if totals["unmatched_prospects"]:
@@ -420,6 +455,8 @@ class CtiStatisticsCollector:
                 notes.append(self.product_note or "CTIが架電結果詳細を返さなかったため、NGが対話有か対話無か判定できません。")
         rank_note = " ".join(notes + self.history_notes)
         own_rows = sum(totals["counters"][h]["total_calls"] for h in range(24))
+        log.info("集計終了（%.1f秒）：本人の履歴 %d件／時間帯ごとの対話 %s／お知らせ：%s", time.monotonic() - collect_started, own_rows,
+                 {h: c["dialogues"] for h, c in totals["counters"].items() if c["total_calls"]}, rank_note or "なし")
         return StatisticsSnapshot(**{**base, "talk_seconds": totals["talk_seconds"], "history_rows": own_rows},
                                   history_counters=totals["counters"], first_history_hour=totals["first_hour"], note=rank_note,
                                   intervals={minute: {**counts, "dialogue_seconds": halves["dialogue_seconds"][minute]}
@@ -464,6 +501,7 @@ class CtiStatisticsCollector:
                 self.restore_dates(cti, dates)
             except RuntimeError as exc:
                 self.history_notes.append(f"架電履歴の検索日時を元に戻せませんでした（{exc}）。")
+        log_history_rows(rows, day, staff_name)
         if total != len(rows):
             raise RuntimeError(f"履歴は{total}件ですが{len(rows)}件しか読めませんでした。")
         staff_after = next((t for t in tables if t["hwnd"] == staff["hwnd"]), None)
@@ -575,11 +613,13 @@ class CtiStatisticsCollector:
                 raise RuntimeError("検索後の画面を取得できませんでした。")
             after_controls = descendants(after["nodes"], refreshed_page["hwnd"])
             total = history_total(after_controls)
-        except RuntimeError:
+        except RuntimeError as exc:
             empty = self.empty_search_result(cti, refreshed_page, handles)
             if empty is None:
                 raise
+            log.info("架電履歴の検索結果は0件です（%s）。", exc)
             return [], [], empty[0], empty[1], refreshed_page, 0
+        log.info("架電履歴の検索結果 %d件／1ページ目 %d行／表の列 %s", total, len(grid["rows"]), grid["headers"])
         rows = list(grid["rows"])
         first_page = list(grid["rows"])
         if len(rows) < total:
@@ -595,6 +635,7 @@ class CtiStatisticsCollector:
                 if not grid["rows"]:
                     break
                 rows.extend(grid["rows"])
+                log.info("架電履歴：%d / %d件まで読みました。", len(rows), total)
             # 担当者が次に開いたときのため、1ページ目へ戻す（失敗しても集計には影響しない）。
             try:
                 self.press(find_button(after_controls, "最初"), 5000)
@@ -654,11 +695,15 @@ class CtiStatisticsCollector:
         combo = find_labeled_combo(controls, "商材")
         if combo is None:
             self.product_note = "架電履歴の商材欄を特定できないため、商材を自動で選んでいません。"
+            log.warning("架電履歴の商材欄を特定できません。")
             return None
         items = self.combo_items(combo)
         current = self.send_message(combo["hwnd"], CB_GETCURSEL)
         target, reason = product_to_select(items or [], current, preferred)
         self.product_note = reason
+        log.info("架電履歴の商材欄：表示「%s」・%s／選択肢 %s／選択位置 %s／架電画面の商材「%s」→ %s%s",
+                 combo.get("text", ""), "操作可" if combo.get("enabled") else "固定（灰色）", items, current, preferred,
+                 f"自動で「{items[target]}」を選ぶ" if target is not None else "選ばない", f"（{reason}）" if reason else "")
         if target is None:
             return None
         self.check_cancelled()
@@ -673,6 +718,7 @@ class CtiStatisticsCollector:
             raise RuntimeError("架電履歴の商材の切り替えに応答がありません。")
         if self.send_message(combo["hwnd"], CB_GETCURSEL) != index:
             raise RuntimeError("架電履歴の商材が切り替わりませんでした。")
+        log.info("架電履歴の商材を選択位置 %d に切り替えました。", index)
 
     def restore_choice(self, product):
         """自動で選んだ商材を、担当者が選んでいた状態（未選択）へ戻す。取消済みでも戻す。"""
