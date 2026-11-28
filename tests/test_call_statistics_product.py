@@ -23,19 +23,21 @@ class FastEvent(threading.Event):
 
 
 def fake_history_screen(monkeypatch, items, cursel, search_ok=True, main_product="", dates=None, target_day=None, fail_dates=False,
-                        no_calls=False, stuck=False, calls=None, short_reads=()):
+                        no_calls=False, stuck=False, calls=None, short_reads=(), commit_only=False, ignores_selection=False):
     """dates は検索日時の欄（開始・終了）の初期表示。省略時は当日の00:00:00〜23:59:59。
 
     no_calls: 検索結果が0件（CTIは表も件数も変えず、検索ボタンも押せるまま）。
     stuck: 検索後も表が空のまま、検索ボタンは押せなくなっている（0件とは判断しない）。
     calls: 対象日の履歴の件数（表は50件ずつのページ。「次へ」「最初」でページが変わる）。省略時は2件。
     short_reads: 表の読み取りのうち、途中までしか読めない回（検索後の何回目の読み取りか、0始まり）。
+    commit_only: 選択の確定（CBN_SELENDOK）で初めて検索条件の商材が変わるCTI（米坂さんの環境）。
+    ignores_selection: ツールからの選択では検索条件の商材が変わらないCTI（手で選ぶしかない）。
     """
     today = datetime.now(JST).date().isoformat()
     day = target_day or today
     state = {"cursel": cursel, "searched_with": None, "events": [], "searched_range": None,
              "dates": list(dates or [f"{today} 00:00:00", f"{today} 23:59:59"]), "search_enabled": True,
-             "page": 0, "reads": []}
+             "page": 0, "reads": [], "product": cursel}
 
     def node(hwnd, parent, cls, text="", rect=(0, 0, 0, 0), control_id=None, visible=False):
         return {"hwnd": hwnd, "parent_hwnd": parent, "class_name": cls, "text": text, "rect": list(rect),
@@ -70,8 +72,8 @@ def fake_history_screen(monkeypatch, items, cursel, search_ok=True, main_product
     def history_rows():
         if state["searched_with"] is None or no_calls or stuck:
             return []
-        # 商材を選んで検索したときだけ、CTIは詳細を返す。検索日時に入る日の行だけを返す。
-        detail = "現アナNG" if items[state["searched_with"]] != "-" else ""
+        # 商材を選んで検索したときだけ、CTIは詳細を返す（未選択だと列ごと無い）。検索日時に入る日の行だけを返す。
+        detail = "現アナNG" if items[state["searched_with"]] != "-" else None
         start, end = (text[:10] for text in state["searched_range"])
         rows = []
         if calls is not None:
@@ -88,6 +90,9 @@ def fake_history_screen(monkeypatch, items, cursel, search_ok=True, main_product
                           "架電結果詳細": detail, "対応スタッフ": "姓　名", "通話ユニークID": f"c1-{index}"},
                          {"対応日時": f"{stamp} 10:05:00", "IP電話通話時間": "0", "管理番号": f"B{index}", "架電結果": "留守",
                           "架電結果詳細": "-", "対応スタッフ": "姓　名", "通話ユニークID": f"c2-{index}"}]
+                if detail is None:
+                    for r in rows:
+                        r.pop("架電結果詳細", None)
         return rows
 
     def set_date(api, pid, picker, value):
@@ -101,6 +106,8 @@ def fake_history_screen(monkeypatch, items, cursel, search_ok=True, main_product
         # 0件・クリア後の空の表は、検索結果の列（IP電話通話時間など）を持たない。
         headers = (["対応日時", "管理番号", "会社"] if no_calls or stuck else
                    ["対応日時", "IP電話通話時間", "管理番号", "架電結果", "架電結果詳細", "対応スタッフ", "通話ユニークID"])
+        if state["searched_with"] is not None and items[state["searched_with"]] == "-":
+            headers = [h for h in headers if h != "架電結果詳細"]
         rows = history_rows()[state["page"] * 50:(state["page"] + 1) * 50]
         if state["searched_with"] is not None:
             if len(state["reads"]) in short_reads:
@@ -130,13 +137,17 @@ def fake_history_screen(monkeypatch, items, cursel, search_ok=True, main_product
                 state["events"].append(("set", wparam))
                 value = wparam
             elif message == service.WM_COMMAND and lparam == 26:
-                assert hwnd == 12 and wparam == (service.CBN_SELCHANGE << 16) | 0x2B26
-                state["events"].append(("notify", state["cursel"]))
+                assert hwnd == 12 and wparam & 0xffff == 0x2B26
+                code = wparam >> 16
+                assert code in (service.CBN_SELCHANGE, service.CBN_SELENDOK)
+                state["events"].append(("notify" if code == service.CBN_SELCHANGE else "commit", state["cursel"]))
+                if not ignores_selection and (code == service.CBN_SELENDOK or not commit_only):
+                    state["product"] = state["cursel"]
             elif message == service.WM_COMMAND and lparam == 27:
                 state["events"].append(("search", state["cursel"]))
                 if not search_ok:
                     return 0
-                state["searched_with"] = state["cursel"]
+                state["searched_with"] = state["product"]
                 state["searched_range"] = tuple(state["dates"])
                 if history_rows() or stuck:
                     state["search_enabled"] = False  # 結果を表示するとクリアまで検索ボタンは押せない
@@ -169,13 +180,39 @@ def fake_history_screen(monkeypatch, items, cursel, search_ok=True, main_product
 def test_unselected_product_is_selected_only_for_the_search_and_restored(monkeypatch):
     collector, state, run, day = fake_history_screen(monkeypatch, ["-", "自社コラボ"], 0)
     rows = run()
-    assert state["events"] == [("set", 1), ("notify", 1), ("search", 1), ("set", 0), ("notify", 0)]
+    assert state["events"] == [("set", 1), ("notify", 1), ("commit", 1), ("search", 1), ("set", 0), ("notify", 0), ("commit", 0)]
     assert state["cursel"] == 0
     assert collector.history_notes == [] and collector.product_note == ""
     counts = hourly_history_totals(rows, day, "姓 名")["counters"][10]
     assert counts["ng_without_dialogue"] == 1 and counts["ng_with_dialogue"] == 0 and counts["dialogues"] == 0
     # クリアの比較に使う検索条件は、元に戻した後の状態。
     assert collector._history_context["conditions"][26] == "-"
+
+
+def test_product_is_committed_for_a_cti_that_waits_for_the_selection_to_be_confirmed(monkeypatch):
+    collector, state, run, day = fake_history_screen(monkeypatch, ["-", "自社コラボ", "WiMAX"], 0, main_product="自社コラボ",
+                                                     commit_only=True)
+    rows = run()
+    assert state["events"] == [("set", 1), ("notify", 1), ("commit", 1), ("search", 1), ("set", 0), ("notify", 0), ("commit", 0)]
+    assert state["product"] == 0  # 終わったら未選択に戻っている
+    assert collector.product_note == ""
+    assert hourly_history_totals(rows, day, "姓 名")["counters"][10]["ng_without_dialogue"] == 1
+
+
+def test_missing_detail_column_after_auto_selection_asks_to_choose_the_product_by_hand(monkeypatch):
+    collector, state, run, day = fake_history_screen(monkeypatch, ["-", "自社コラボ", "WiMAX"], 0, main_product="自社コラボ",
+                                                     ignores_selection=True)
+    rows = run()
+    assert "反映されませんでした" in collector.product_note
+    assert "見たい商材に手で選び" in collector.product_note
+    assert hourly_history_totals(rows, day, "姓 名")["counters"][10]["dialogues"] is None
+
+
+def test_missing_detail_column_keeps_the_reason_the_product_was_not_chosen(monkeypatch):
+    collector, state, run, _ = fake_history_screen(monkeypatch, ["-", "商材A", "商材B"], 0)
+    run()
+    assert "選べる商材が2件" in collector.product_note
+    assert "見たい商材に手で選び" in collector.product_note
 
 
 def test_product_chosen_by_the_operator_is_left_alone(monkeypatch):
@@ -187,7 +224,7 @@ def test_product_chosen_by_the_operator_is_left_alone(monkeypatch):
 def test_product_shown_on_the_call_screen_is_selected_among_several(monkeypatch):
     collector, state, run, day = fake_history_screen(monkeypatch, ["-", "商材A", "自社コラボ"], 0, main_product="自社コラボ")
     rows = run()
-    assert state["events"] == [("set", 2), ("notify", 2), ("search", 2), ("set", 0), ("notify", 0)]
+    assert state["events"] == [("set", 2), ("notify", 2), ("commit", 2), ("search", 2), ("set", 0), ("notify", 0), ("commit", 0)]
     assert hourly_history_totals(rows, day, "姓 名")["counters"][10]["ng_without_dialogue"] == 1
 
 
@@ -205,7 +242,7 @@ def test_product_is_restored_when_the_search_fails(monkeypatch):
     collector, state, run, _ = fake_history_screen(monkeypatch, ["-", "自社コラボ"], 0, search_ok=False)
     with pytest.raises(RuntimeError, match="検索応答"):
         run()
-    assert state["events"] == [("set", 1), ("notify", 1), ("search", 1), ("set", 0), ("notify", 0)]
+    assert state["events"] == [("set", 1), ("notify", 1), ("commit", 1), ("search", 1), ("set", 0), ("notify", 0), ("commit", 0)]
     assert state["cursel"] == 0
 
 
@@ -309,7 +346,7 @@ def test_past_day_is_searched_with_that_day_only_and_the_period_is_restored(monk
     rows = run()
     assert state["events"] == [
         ("date", "start", f"{past} 00:00:00"), ("date", "end", f"{past} 23:59:59"),
-        ("set", 1), ("notify", 1), ("search", 1), ("set", 0), ("notify", 0),
+        ("set", 1), ("notify", 1), ("commit", 1), ("search", 1), ("set", 0), ("notify", 0), ("commit", 0),
         ("date", "start", wide[0]), ("date", "end", wide[1])]
     assert state["searched_range"] == (f"{past} 00:00:00", f"{past} 23:59:59")
     assert state["dates"] == wide
@@ -525,7 +562,7 @@ def test_period_and_product_are_restored_when_cancelled_during_the_search(monkey
     with pytest.raises(service.CollectionCancelled):
         run()
     assert state["dates"] == wide and state["cursel"] == 0
-    assert state["events"][-4:] == [("set", 0), ("notify", 0), ("date", "start", wide[0]), ("date", "end", wide[1])]
+    assert state["events"][-5:] == [("set", 0), ("notify", 0), ("commit", 0), ("date", "start", wide[0]), ("date", "end", wide[1])]
 
 
 def test_each_page_is_read_once_with_only_the_columns_used(monkeypatch):
